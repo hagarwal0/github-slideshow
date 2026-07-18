@@ -10,19 +10,24 @@ Safety model:
   * Hidden and system folders are skipped unless you opt in.
 
 Typical use:
-  # 1. See what it WOULD do (no changes):
-  python3 tidyfolders.py ~/Downloads --organize --dedupe
+  # 1. See what it WOULD do (no changes), and save a CSV of every duplicate set:
+  python3 tidyfolders.py ~/Downloads --organize --dedupe --report
 
   # 2. Actually do it:
   python3 tidyfolders.py ~/Downloads --organize --dedupe --apply
+
+  # Sort into YYYY/MM folders (by modified date) instead of category folders:
+  python3 tidyfolders.py ~/Downloads --by-date --dedupe --apply
 """
 
 import argparse
+import csv
 import hashlib
 import os
 import shutil
 import sys
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 # extension -> category folder
@@ -96,9 +101,17 @@ def main(argv=None):
     ap.add_argument("target", type=Path, help="Folder to tidy.")
     ap.add_argument("--dedupe", action="store_true", help="Move duplicate files to _tidy_trash/.")
     ap.add_argument("--organize", action="store_true", help="Sort files into category subfolders.")
+    ap.add_argument("--by-date", action="store_true",
+                    help="Organize into YYYY/MM folders by modified date (instead of category).")
+    ap.add_argument("--report", action="store_true",
+                    help="Write a CSV of every duplicate set to tidyfolders_duplicates.csv.")
     ap.add_argument("--apply", action="store_true", help="Actually make changes (default is dry-run).")
     ap.add_argument("--include-hidden", action="store_true", help="Also process dot-files/dot-folders.")
     args = ap.parse_args(argv)
+
+    # --by-date implies organizing; it just changes the folder scheme.
+    if args.by_date:
+        args.organize = True
 
     root = args.target.expanduser().resolve()
     if not root.is_dir():
@@ -118,6 +131,7 @@ def main(argv=None):
     dedupe_actions = []   # (src, dest_in_trash)
     kept_after_dedupe = set(files)
 
+    report_rows = []  # for --report: one row per file in a duplicate set
     if args.dedupe:
         by_hash = defaultdict(list)
         for p in files:
@@ -126,14 +140,20 @@ def main(argv=None):
             except OSError as e:
                 print(f"  skip (unreadable): {p} ({e})")
         dup_groups = 0
-        for _, group in by_hash.items():
+        for (size, digest), group in by_hash.items():
             if len(group) < 2:
                 continue
             dup_groups += 1
             keeper = pick_keeper(group)
             print(f"  duplicate set ({len(group)} copies), keeping: {keeper.relative_to(root)}")
             for p in group:
-                if p == keeper:
+                is_keeper = (p == keeper)
+                report_rows.append({
+                    "sha256": digest, "size_bytes": size,
+                    "action": "keep" if is_keeper else "trash",
+                    "path": str(p.relative_to(root)),
+                })
+                if is_keeper:
                     continue
                 dest = unique_dest(trash / p.relative_to(root), reserved)
                 dedupe_actions.append((p, dest))
@@ -141,24 +161,35 @@ def main(argv=None):
                 print(f"      -> trash: {p.relative_to(root)}")
         if dup_groups == 0:
             print("  no duplicates found.")
-        print(f"  duplicate files to trash: {len(dedupe_actions)}\n")
+        print(f"  duplicate files to trash: {len(dedupe_actions)}")
+        if args.report:
+            report_path = root / "tidyfolders_duplicates.csv"
+            with report_path.open("w", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=["sha256", "size_bytes", "action", "path"])
+                w.writeheader()
+                w.writerows(report_rows)
+            print(f"  wrote duplicate report: {report_path} ({len(report_rows)} rows)")
+        print()
 
     organize_actions = []  # (src, dest)
     if args.organize:
         for p in sorted(kept_after_dedupe):
-            # don't move things already sitting in a category folder at the top level
-            rel = p.relative_to(root)
-            cat = category_for(p.suffix)
-            dest_dir = root / cat
-            # skip if already correctly placed directly under its category folder
+            if args.by_date:
+                # YYYY/MM folder based on last-modified time
+                dt = datetime.fromtimestamp(p.stat().st_mtime)
+                dest_dir = root / f"{dt.year:04d}" / f"{dt.month:02d}"
+            else:
+                dest_dir = root / category_for(p.suffix)
+            # skip if already correctly placed directly under its target folder
             if p.parent == dest_dir:
                 continue
             dest = unique_dest(dest_dir / p.name, reserved)
             organize_actions.append((p, dest))
-        print(f"  files to organize into category folders: {len(organize_actions)}")
+        scheme = "YYYY/MM date folders" if args.by_date else "category folders"
+        print(f"  files to organize into {scheme}: {len(organize_actions)}")
         counts = defaultdict(int)
         for _, dest in organize_actions:
-            counts[dest.parent.name] += 1
+            counts[str(dest.parent.relative_to(root))] += 1
         for cat, n in sorted(counts.items()):
             print(f"      {cat}/: {n}")
         print()
